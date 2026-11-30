@@ -1,3 +1,8 @@
+/* ---------------------------
+   CONFIG — fieldnames on "Duty Assignment"
+----------------------------*/
+const DA_PRACTITIONER_FIELD = "healthcare_practitioner";  // Link → Healthcare Practitioner
+const DA_NAME_FIELD = "full_name";                        // Data
 
 
 frappe.pages['dental-schedule'].on_page_load = function (wrapper) {
@@ -86,6 +91,8 @@ function load_dependencies() {
 
 /* ---------------------------
    INIT
+   Only "name" is requested here — it is always permitted.
+   All other fields are read from the full doc in load_events().
 ----------------------------*/
 function init_calendar() {
 
@@ -93,7 +100,8 @@ function init_calendar() {
         method: "frappe.client.get_list",
         args: {
             doctype: "Duty Assignment",
-            fields: ["name", "employee", "employee_full_name"]
+            fields: ["name"],
+            limit_page_length: 0
         },
         callback: async function (r) {
 
@@ -108,6 +116,25 @@ function init_calendar() {
 
 
 /* ---------------------------
+   SMALL CACHED FETCH HELPER
+   (avoids fetching the same Employee / Crew again for every assignment)
+----------------------------*/
+const _doc_cache = {};
+
+async function get_doc_cached(doctype, name) {
+    if (!name) return null;
+    const key = `${doctype}::${name}`;
+    if (!(key in _doc_cache)) {
+        _doc_cache[key] = frappe.call({
+            method: "frappe.client.get",
+            args: { doctype, name }
+        }).then(r => r.message || null).catch(() => null);
+    }
+    return _doc_cache[key];
+}
+
+
+/* ---------------------------
    LOAD EVENTS (Crew + Working Days logic)
 ----------------------------*/
 async function load_events(assignments) {
@@ -116,51 +143,39 @@ async function load_events(assignments) {
 
     for (let a of assignments) {
 
-        let res = await frappe.call({
-            method: "frappe.client.get",
-            args: {
-                doctype: "Duty Assignment",
-                name: a.name
-            }
-        });
+        let doc = await get_doc_cached("Duty Assignment", a.name);
+        if (!doc) continue;
 
-        let doc = res.message;
         let rows = doc.branch_schedule_assignment || [];
 
-        let employee = doc.employee;
+        let practitioner = doc[DA_PRACTITIONER_FIELD];
+        let employee_name = doc[DA_NAME_FIELD] || practitioner || doc.name;
         let working_map = new Map();
 
         /* ---------------------------
-           Employee → Crew → Working Days
+           Practitioner → Employee → Crew → Working Days
         ----------------------------*/
+        let prac_doc = await get_doc_cached("Healthcare Practitioner", practitioner);
+
+        if (prac_doc) {
+            employee_name = doc[DA_NAME_FIELD] || prac_doc.practitioner_name || practitioner;
+        }
+
+        let employee = prac_doc && prac_doc.employee;
+
         if (employee) {
 
-            let emp_res = await frappe.call({
-                method: "frappe.client.get",
-                args: {
-                    doctype: "Employee",
-                    name: employee
-                }
-            });
+            let emp_doc = await get_doc_cached("Employee", employee);
 
-            let emp_doc = emp_res.message;
+            if (emp_doc) {
+                if (emp_doc.crew) {
+                    let crew = await get_doc_cached("Crew", emp_doc.crew);
 
-            if (emp_doc && emp_doc.crew) {
-
-                let crew_res = await frappe.call({
-                    method: "frappe.client.get",
-                    args: {
-                        doctype: "Crew",
-                        name: emp_doc.crew
+                    if (crew && crew.working_days) {
+                        crew.working_days.forEach(w => {
+                            working_map.set(w.date, w.shift_type);
+                        });
                     }
-                });
-
-                let crew = crew_res.message;
-
-                if (crew && crew.working_days) {
-                    crew.working_days.forEach(w => {
-                        working_map.set(w.date, w.shift_type);
-                    });
                 }
             }
         }
@@ -178,20 +193,20 @@ async function load_events(assignments) {
             let shift = working_map.get(r.date) || "";
 
             events.push({
-                id: `${a.name}-${r.date}-${r.branch}`,
+                id: `${doc.name}-${r.date}-${r.branch}`,
 
                 start: `${r.date}T08:00:00`,
                 end: `${r.date}T17:00:00`,
 
-                title: `${a.employee_full_name} • ${r.branch}${shift ? " • " + shift : ""}`,
+                title: `${employee_name} • ${r.branch}${shift ? " • " + shift : ""}`,
 
                 extendedProps: {
-                    employee_id: a.employee,
-                    employee_name: a.employee_full_name,
+                    employee_id: practitioner,
+                    employee_name: employee_name,
                     branch: r.branch
                 },
 
-                backgroundColor: get_color(a.name),
+                backgroundColor: get_color(doc.name),
                 borderColor: "#ffffff",
                 textColor: "#1e3a8a"
             });
