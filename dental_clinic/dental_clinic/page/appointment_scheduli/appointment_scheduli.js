@@ -36,6 +36,19 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
     // Custom field on Patient Appointment (Link -> User) holding the user to notify.
     var NOTIFY_USER_FIELD = 'custom_notify_user';
 
+    // ── Video consultations (Google Meet) ──────────────────────
+    // Healthcare Service Unit used for video calls. Video bookings are put in
+    // this unit, and slots picked from it tick "Video consultation"
+    // automatically. Must allow appointments and must NOT allow overlap.
+    // Set to '' to keep the Duty Assignment branch as the unit instead.
+    var VIDEO_SERVICE_UNIT = ''; // '' = video calls use the normal Duty Assignment branch unit
+
+    // Only https links are shown/opened (never javascript: or other schemes).
+    function safe_meet_link(link) {
+        link = String(link || '').trim();
+        return /^https:\/\//i.test(link) ? link : '';
+    }
+
     function is_arrived_state(s) {
         return String(s || '').trim().toLowerCase() === ARRIVED_STATE.toLowerCase();
     }
@@ -268,6 +281,17 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             .btn-cal-state.is-dull,
             .btn-cal-state.is-dull:disabled { background: #ECEEF1 !important; color: #A3A8AF; box-shadow: inset 0 0 0 1px #DADDE2; filter: none; }
             .btn-cal-state.is-dull .btn-cal-state-chip { background: #DADDE2; color: #8C9198; box-shadow: none; }
+            /* Video consultation marker on calendar blocks + meeting box in the popup */
+            .cal-appt-video { position: absolute; top: 1px; right: 19px; font-size: 10px; line-height: 15px; pointer-events: none; }
+            .cal-appt.is-short .cal-appt-video { position: static; margin-left: 4px; }
+            .cal-video-box { margin-top: 14px; padding: 12px 14px; border-radius: 10px; border: 1px solid #B5D4F4; background: #F2F8FE; }
+            .cal-video-box.is-missing { border-color: #F0D9A8; background: #FFF8E9; }
+            .cal-video-title { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+            .cal-video-link { display: block; font-size: 13px; font-weight: 500; word-break: break-all; margin-bottom: 10px; }
+            .cal-video-msg { font-size: 12px; color: #7A5B00; margin-bottom: 10px; }
+            .cal-video-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+            .btn-cal-video { background: #1A73E8; color: #fff; border: none; border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
+            .btn-cal-video:disabled { opacity: .5; cursor: not-allowed; }
         `;
         document.head.appendChild(style);
     })();
@@ -1196,7 +1220,8 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                     'name','status','workflow_state','appointment_type','appointment_for',
                     'practitioner','practitioner_name','department',
                     'service_unit','appointment_date','appointment_time',
-                    'patient','patient_name','company','duration','custom_appt_description'
+                    'patient','patient_name','company','duration','custom_appt_description',
+                    'add_video_conferencing','google_meet_link'
                 ],
                 filters: [
                     ['appointment_date', '>=', f],
@@ -1449,6 +1474,9 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                             : '')
                         + '<span class="cal-appt-time">' + range + tick + '</span>'
                         + '<span class="cal-appt-name">' + esc(who) + '</span>'
+                        + (a.add_video_conferencing || a.google_meet_link
+                            ? '<span class="cal-appt-video" title="Video consultation">&#127909;</span>'
+                            : '')
                         + (geo.height >= TALL_APPT_PX && meta
                             ? '<span class="cal-appt-meta">' + esc(meta) + '</span>' : '')
                         + '</div>';
@@ -1661,6 +1689,97 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
         });
     }
 
+    // ── Google Meet helpers ──────────────────────────────────────
+    // frappe.client.get_value wrapper: cb(row) on success, cb(null) on failure.
+    function get_value_cb(doctype, filters, fieldname, cb) {
+        frappe.call({
+            method: 'frappe.client.get_value',
+            args: { doctype: doctype, filters: filters, fieldname: fieldname },
+            silent: true,
+            callback: function(r) { cb(r.message || null); },
+            error: function() { cb(null); }
+        });
+    }
+
+    function set_value_cb(doctype, name, values, cb) {
+        frappe.call({
+            method: 'frappe.client.set_value',
+            args: { doctype: doctype, name: name, fieldname: values },
+            callback: function(r) { cb(r.message || null); },
+            error: function() { cb(null); }
+        });
+    }
+
+    // The practitioner's Google Calendar: the "Google Calendar" field on the
+    // Healthcare Practitioner, or else the enabled Google Calendar record that
+    // belongs to the practitioner's User. cb(name) or cb(null).
+    function get_practitioner_calendar(practitioner, cb) {
+        if (!practitioner) { cb(null); return; }
+        get_value_cb('Healthcare Practitioner', { name: practitioner }, ['google_calendar', 'user_id'], function(p) {
+            if (!p) { cb(null); return; }
+            if (p.google_calendar) { cb(p.google_calendar); return; }
+            if (!p.user_id) { cb(null); return; }
+            get_value_cb('Google Calendar', { user: p.user_id, enable: 1 }, 'name', function(g) {
+                cb((g && g.name) || null);
+            });
+        });
+    }
+
+    // Makes sure a video appointment has a Google Meet link. Does what you'd
+    // otherwise tick by hand on its Event (Sync with Google Calendar + Add
+    // Video Conferencing), then copies the link onto the appointment.
+    // cb(link) with the https link, or cb(null) after telling the user why.
+    function ensure_meet_link(appointment_name, cb) {
+        function fail(msg) {
+            frappe.msgprint({ title: 'No meeting link', message: msg, indicator: 'orange' });
+            cb(null);
+        }
+
+        get_value_cb('Patient Appointment', { name: appointment_name },
+            ['practitioner', 'event', 'google_meet_link', 'add_video_conferencing'], function(appt) {
+            if (!appt) { fail('Could not read appointment ' + esc(appointment_name) + '.'); return; }
+
+            var existing = safe_meet_link(appt.google_meet_link);
+            if (existing) { cb(existing); return; }
+
+            if (!appt.event) {
+                fail('Appointment ' + esc(appointment_name) + ' has no calendar Event, so no meeting link could be created.');
+                return;
+            }
+
+            get_practitioner_calendar(appt.practitioner, function(cal) {
+                if (!cal) {
+                    fail(esc(appt.practitioner) + ' has no Google Calendar linked. Link one on the Healthcare Practitioner and try again.');
+                    return;
+                }
+
+                set_value_cb('Event', appt.event, {
+                    google_calendar: cal,
+                    sync_with_google_calendar: 1,
+                    add_video_conferencing: 1
+                }, function(ev) {
+                    if (!ev) { fail('Could not update the calendar Event ' + esc(appt.event) + '.'); return; }
+
+                    get_value_cb('Event', { name: appt.event }, 'google_meet_link', function(e2) {
+                        var link = safe_meet_link(e2 && e2.google_meet_link);
+                        if (!link) {
+                            fail('The Event was synced, but Google returned no Meet link. '
+                                + 'Re-authorize the Google Calendar for ' + esc(appt.practitioner) + ' and try again.');
+                            return;
+                        }
+
+                        var updates = { google_meet_link: link };
+                        if (!appt.add_video_conferencing) updates.add_video_conferencing = 1;
+                        set_value_cb('Patient Appointment', appointment_name, updates, function() {
+                            // Even if this save failed, the link exists on the Event.
+                            cb(link);
+                        });
+                    });
+                });
+            });
+        });
+    }
+
     // ── Booking dialog ───────────────────────────────────────────
     function open_booking_dialog(prefill) {
         prefill = prefill || {};
@@ -1714,6 +1833,12 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                     fieldtype: 'Int', fieldname: 'duration', label: 'Duration (mins)',
                     default: prefill.duration || 15
                 },
+                {
+                    fieldtype: 'Check', fieldname: 'add_video_conferencing',
+                    label: 'Video consultation (Google Meet)',
+                    default: (VIDEO_SERVICE_UNIT && prefill.service_unit === VIDEO_SERVICE_UNIT) ? 1 : 0,
+                    description: 'Creates a Google Meet link and sends it to the patient.'
+                },
                 { fieldtype: 'Section Break' },
                 {
                     fieldtype: 'Small Text', fieldname: 'custom_appt_description', label: 'Description',
@@ -1732,7 +1857,19 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                 }
                 run_availability_check(false, function(is_available) {
                     if (!is_available) return;
-                    do_insert(values);
+                    if (!values.add_video_conferencing) { do_insert(values); return; }
+
+                    // Video call: the doctor needs an authorized Google Calendar,
+                    // otherwise no Meet link can be created. Check before booking.
+                    get_practitioner_calendar(values.practitioner, function(cal) {
+                        if (cal) { do_insert(values); return; }
+                        frappe.msgprint({
+                            title: 'No Google Calendar',
+                            message: esc(values.practitioner) + ' has no Google Calendar linked, so no meeting link can be created. '
+                                + 'Link one on the Healthcare Practitioner, or untick "Video consultation".',
+                            indicator: 'orange'
+                        });
+                    });
                 });
             }
         };
@@ -1765,6 +1902,19 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             });
         }
 
+        // Service unit: the video unit for video calls, otherwise the
+        // practitioner's Duty Assignment branch for that date.
+        function sync_service_unit() {
+            if (!dialog) return;
+            if (dialog.get_value('add_video_conferencing') && VIDEO_SERVICE_UNIT) {
+                dialog.set_value('service_unit', VIDEO_SERVICE_UNIT);
+                return;
+            }
+            var values = dialog.get_values(true) || {};
+            var duty = get_duty_for(values.practitioner || prefill.practitioner, values.appointment_date);
+            if (duty && duty.branch) dialog.set_value('service_unit', duty.branch);
+        }
+
         function set_status(html, ok) {
             dialog.fields_dict.availability_status.$wrapper.html(
                 '<div class="cal-avail-box ' + (ok ? 'cal-avail-ok' : 'cal-avail-bad') + '">' + frappe.utils.escape_html(html) + '</div>'
@@ -1790,8 +1940,7 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             check_slot_availability(prac, date, time, dur, function(is_available, message) {
                 set_status(message, is_available);
 
-                var duty = get_duty_for(prac, date);
-                if (duty && duty.branch) dialog.set_value('service_unit', duty.branch);
+                sync_service_unit();
 
                 if (cb) cb(is_available);
             });
@@ -1813,6 +1962,7 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                         department: values.department,
                         appointment_type: values.appointment_type,
                         custom_appt_description: values.custom_appt_description.trim(),
+                        add_video_conferencing: values.add_video_conferencing ? 1 : 0,
                         company: frappe.defaults.get_default('company')
                         // workflow_state is left unset: Frappe assigns the workflow's
                         // own default state (e.g. "Pending") on insert. We move it on
@@ -1826,9 +1976,12 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                     var new_doc = r.message;
                     var who = values.patient_name ? ' for ' + values.patient_name : '';
 
+                    var meet_link = safe_meet_link(new_doc.google_meet_link);
+
                     function done() {
                         frappe.show_alert({
-                            message: 'Appointment ' + new_doc.name + ' booked' + who,
+                            message: 'Appointment ' + new_doc.name + ' booked' + who
+                                + (meet_link ? ' — Google Meet link created' : ''),
                             indicator: 'green'
                         });
                         dialog.hide();
@@ -1837,11 +1990,24 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
 
                     // Best-effort: if no action currently leads to "Scheduled", the
                     // appointment still books — it just stays at its default state.
-                    get_workflow_transitions(new_doc, function(transitions) {
-                        var match = (transitions || []).find(function(t) { return t.next_state === 'Scheduled'; });
-                        if (!match) { done(); return; }
-                        apply_workflow_action(new_doc, match.action, function() { done(); });
-                    });
+                    function move_to_scheduled() {
+                        get_workflow_transitions(new_doc, function(transitions) {
+                            var match = (transitions || []).find(function(t) { return t.next_state === 'Scheduled'; });
+                            if (!match) { done(); return; }
+                            apply_workflow_action(new_doc, match.action, function() { done(); });
+                        });
+                    }
+
+                    // Video call without a link yet: switch on Google sync +
+                    // conferencing on its Event, then store the Meet link.
+                    if (values.add_video_conferencing && !meet_link) {
+                        ensure_meet_link(new_doc.name, function(link) {
+                            meet_link = link || '';
+                            move_to_scheduled();
+                        });
+                    } else {
+                        move_to_scheduled();
+                    }
                 },
                 error: function() {
                     dialog.set_df_property('patient', 'read_only', 0);
@@ -1862,6 +2028,10 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
         if (apt_type_ctrl && apt_type_ctrl.$input) {
             apt_type_ctrl.$input.on('change awesomplete-selectcomplete', sync_duration_from_appointment_type);
         }
+
+        // Ticking / unticking "Video consultation" switches the service unit.
+        var video_ctrl = dialog.fields_dict.add_video_conferencing;
+        if (video_ctrl && video_ctrl.$input) video_ctrl.$input.on('change', sync_service_unit);
 
         // Re-check whenever the date or time changes.
         ['appointment_date', 'appointment_time'].forEach(function(fn) {
@@ -2127,6 +2297,7 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             modal_row('Service Unit', esc(a.service_unit || '—')) +
             '<div class="cal-modal-desc"><div class="k">Description</div>'
                 + '<div class="v">' + esc(a.custom_appt_description || '—') + '</div></div>' +
+            video_box_html(a) +
             '<div class="cal-wf-title">Workflow status</div>' +
             '<div class="cal-wf-row" id="cal-modal-wf-actions">'
                 + '<span class="cal-wf-note">Loading status actions…</span>'
@@ -2156,7 +2327,72 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
         };
         bg.addEventListener('click', function(e) { if (e.target === bg) bg.remove(); });
 
+        wire_video_box(a, bg);
         load_workflow_action_buttons(a, bg);
+    }
+
+    // ── Video section of the popup ───────────────────────────────
+    // Video appointment with a link: link + Join + Copy.
+    // Video appointment without a link: warning + "Create meeting link".
+    // Normal appointment that can still change: "Make it a video call".
+    function video_box_html(a) {
+        var link = safe_meet_link(a.google_meet_link);
+        var can_change = !is_cancelled(a) && a.status !== 'Closed';
+
+        if (link) {
+            return '<div class="cal-video-box">'
+                + '<div class="cal-video-title">&#127909; Video consultation — Google Meet</div>'
+                + '<a class="cal-video-link" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + esc(link) + '</a>'
+                + '<div class="cal-video-btns">'
+                +   '<button type="button" class="btn-cal-video" id="mv-join">Join meeting</button>'
+                +   '<button type="button" class="btn-cal-ghost" id="mv-copy">Copy link</button>'
+                + '</div></div>';
+        }
+        if (a.add_video_conferencing) {
+            return '<div class="cal-video-box is-missing">'
+                + '<div class="cal-video-title">&#127909; Video consultation</div>'
+                + '<div class="cal-video-msg">No meeting link has been created yet.</div>'
+                + (can_change
+                    ? '<div class="cal-video-btns"><button type="button" class="btn-cal-video" id="mv-create">Create meeting link</button></div>'
+                    : '')
+                + '</div>';
+        }
+        if (!can_change) return '';
+        return '<div class="cal-video-box is-missing">'
+            + '<div class="cal-video-title">In-person appointment</div>'
+            + '<div class="cal-video-btns"><button type="button" class="btn-cal-ghost" id="mv-create">Make it a video call</button></div>'
+            + '</div>';
+    }
+
+    function wire_video_box(a, bg) {
+        var link = safe_meet_link(a.google_meet_link);
+
+        var join = bg.querySelector('#mv-join');
+        if (join) join.onclick = function() { window.open(link, '_blank', 'noopener'); };
+
+        var copy = bg.querySelector('#mv-copy');
+        if (copy) copy.onclick = function() {
+            frappe.utils.copy_to_clipboard(link);
+        };
+
+        var create = bg.querySelector('#mv-create');
+        if (create) create.onclick = function() {
+            create.disabled = true;
+            create.textContent = 'Creating link…';
+            ensure_meet_link(a.name, function(new_link) {
+                if (!new_link) {
+                    create.disabled = false;
+                    create.textContent = a.add_video_conferencing ? 'Create meeting link' : 'Make it a video call';
+                    return;
+                }
+                a.google_meet_link = new_link;
+                a.add_video_conferencing = 1;
+                frappe.show_alert({ message: 'Google Meet link created', indicator: 'green' });
+                bg.remove();
+                show_modal(a);   // reopen with the link shown
+                load_schedule(); // video marker on the calendar
+            });
+        };
     }
 
     function load_workflow_action_buttons(a, bg) {
