@@ -9,7 +9,7 @@ frappe.pages['dental-schedule'].on_page_load = function (wrapper) {
 
     let page = frappe.ui.make_app_page({
         parent: wrapper,
-        title: 'Dental Schedule',
+        title: 'Daily Rota',
         single_column: true
     });
 
@@ -33,7 +33,7 @@ frappe.pages['dental-schedule'].on_page_load = function (wrapper) {
                 border-radius:10px;
                 margin: 0 12px 10px 12px;
             ">
-                Dental Schedule
+                Daily Rota
             </div>
 
             <!-- FILTER BAR -->
