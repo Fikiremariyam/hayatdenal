@@ -6,7 +6,10 @@
 //   Home/Compliance/<Category>/<sub folders>/<files>
 // DocType records (e.g. Dental Compliance Form) are attached to a folder through
 // a Link field `compliance_folder` (Options: File) on that DocType.
-// No Python code is needed.
+//
+// Files are listed, searched and opened through three API Server Scripts
+// (compliance_children, compliance_search, compliance_open), so every user who
+// can open the page sees ALL files, including private files uploaded by others.
 // =============================================================================
 (() => {
   const ROOT = "Home/Compliance";
@@ -17,10 +20,10 @@
   // roles:  optional; only users with one of these roles can open the card
   const CATEGORIES = [
     { title: "Policy", folder: "Policy", color: "#d0202a" },
-    { title: "Complaints & Significant Events", folder: "Complaints and Significant Events", color: "#0e6f82", roles: ["System Manager"] },
+    { title: "Complaints & Significant Events", folder: "Complaints and Significant Events", color: "#0e6f82" },
     { title: "Audits", folder: "Audits", color: "#45ad4b" },
     { title: "Risk Assessments", folder: "Risk Assessments", color: "#ef7633" },
-    { title: "Staff / HR", folder: "Staff and HR", color: "#7459a6", roles: ["System Manager", "HR Manager"] },
+    { title: "Staff / HR", folder: "Staff and HR", color: "#7459a6" },
     { title: "Staff Meetings", folder: "Staff Meetings", color: "#cc9b26" },
     { title: "Health & Safety / COSHH", folder: "Health and Safety - COSHH", color: "#283f92" },
     { title: "Fire", folder: "Fire", color: "#8d734d" },
@@ -229,12 +232,8 @@ const ALLOWED_TYPES = [
   });
 
   async function getChildren(folder) {
-    const files = await frappe.db.get_list("File", {
-      filters: { folder },
-      fields: ["name", "file_name", "is_folder", "file_url"],
-      order_by: "is_folder desc, file_name asc",
-      limit: 1000,
-    });
+    // Server Script: returns every file in the folder, whoever uploaded it
+    const files = (await call("compliance_children", { folder })) || [];
     const items = files.map((f) => ({ ...f, kind: f.is_folder ? "folder" : kindOf(f.file_name) }));
 
     for (const t of await linkedDoctypes()) {
@@ -251,16 +250,8 @@ const ALLOWED_TYPES = [
   }
 
   async function searchFiles(q) {
-    const files = await frappe.db.get_list("File", {
-      filters: [
-        ["folder", "like", `${ROOT}/%`],
-        ["is_folder", "=", 0],
-        ["file_name", "like", `%${q}%`],
-      ],
-      fields: ["name", "file_name", "folder", "file_url"],
-      order_by: "file_name asc",
-      limit: 50,
-    });
+    // Server Script: searches every file under Home/Compliance, whoever uploaded it
+    const files = (await call("compliance_search", { q })) || [];
     const results = files.map((r) => ({ ...r, kind: kindOf(r.file_name) }));
 
     for (const t of await linkedDoctypes()) {
@@ -494,7 +485,9 @@ const ALLOWED_TYPES = [
     openItem(item) {
       if (!item) return;
       if (item.doctype) frappe.set_route("Form", item.doctype, item.name);
-      else if (item.file_url) window.open(item.file_url, "_blank");
+      // Open through the Server Script so private files uploaded by others work too
+      else if (item.kind !== "folder")
+        window.open(`/api/method/compliance_open?file=${encodeURIComponent(item.name)}`, "_blank");
     }
 
     // ---------- Actions ----------
