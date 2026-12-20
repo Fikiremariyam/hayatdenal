@@ -113,7 +113,15 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
     //   duty_cache[practitioner] = { "YYYY-MM-DD": { branch, day_name }, ... }
     //       An empty `branch` means Clinical Management explicitly marked the
     //       practitioner not available that date (row exists, but not bookable).
+    //   Each date entry is { branch, day_name, windows: [{start, end, branch}], all_day }
+    //   where windows are the on-duty From/To times (minutes) of that date's rows.
     var duty_cache = {};
+
+    // Fieldnames of the From / To time columns on the Duty Assignment child table
+    // (branch_schedule_assignment). The first name that exists on a row is used,
+    // so put your real fieldname first if it is not one of these.
+    var DUTY_FROM_FIELDS = ['from_time', 'from', 'start_time', 'time_from'];
+    var DUTY_TO_FIELDS   = ['to_time', 'to', 'end_time', 'time_to'];
 
     // Used to ignore stale responses when the user changes filters mid-load.
     var active_load_key = '';
@@ -197,6 +205,9 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             .cal-day-slot { height: 52px; border-bottom: 1px solid var(--border-color); padding: 2px 4px; cursor: pointer; transition: background .1s; }
             .cal-day-slot:hover { background: var(--subtle-bg); }
             .cal-day-slot.cal-slot-off, .cal-day-slot.cal-slot-off:hover { cursor: not-allowed; background: transparent; }
+            /* Working that day, but this time is outside the Duty Assignment From/To window */
+            .cal-day-slot.cal-slot-offduty, .cal-day-slot.cal-slot-offduty:hover { cursor: not-allowed; background: #F1E4D3; }
+            .cal-day-col.today .cal-day-slot.cal-slot-offduty { background: #ECD9BE; }
             /* Working that day, but this time is outside their Practitioner Schedule */
             .cal-day-slot.cal-slot-outside { background: repeating-linear-gradient(45deg, rgba(0,0,0,.035) 0 6px, transparent 6px 12px); }
             .cal-lane-head-row { display: grid; border-bottom: 1px solid var(--border-color); background: var(--card-bg); }
@@ -784,10 +795,11 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
             hi = (hi === null) ? e : Math.max(hi, e);
         }
 
-        // 1) Schedule hours on the weekdays being shown.
+        // 1) Schedule hours + Duty Assignment From/To windows on the dates shown.
         (ids || []).forEach(function(id) {
             (dates || []).forEach(function(d) {
                 hours_for(id, d).forEach(function(r) { widen(r.start, r.end); });
+                (duty_windows(id, d) || []).forEach(function(r) { widen(r.start, r.end); });
             });
         });
         // 2) Nothing on those weekdays: use the schedule's hours from any day.
@@ -977,8 +989,65 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
         return selected_ids().filter(function(id) { return is_day_working(id, date); });
     }
 
+    // On-duty windows [{start, end, branch}] for that date from the Duty
+    // Assignment From/To times. [] = not working. null = working, but the row
+    // gives no times, so the whole day counts (only the Practitioner Schedule limits it).
+    function duty_windows(practitioner, date) {
+        var rec = get_duty_for(practitioner, date);
+        if (!rec || !rec.branch) return [];
+        if (rec.all_day || !rec.windows || !rec.windows.length) return null;
+        return rec.windows;
+    }
+
+    // Does [start, end) fall completely inside one of the on-duty windows?
+    function is_within_duty(practitioner, date, start, end) {
+        if (!is_day_working(practitioner, date)) return false;
+        var w = duty_windows(practitioner, date);
+        if (w === null) return true;
+        return w.some(function(r) { return start >= r.start && end <= r.end; });
+    }
+
+    // Does [start, end) touch an on-duty window at all? (Used to shade grid cells.)
+    function touches_duty(practitioner, date, start, end) {
+        if (!is_day_working(practitioner, date)) return false;
+        var w = duty_windows(practitioner, date);
+        if (w === null) return true;
+        return w.some(function(r) { return start < r.end && r.start < end; });
+    }
+
+    // Branch of the duty window that contains this start time (rows on one date
+    // can point to different branches); falls back to the date's first branch.
+    function duty_branch_at(practitioner, date, start) {
+        var w = duty_windows(practitioner, date);
+        if (w) {
+            var hit = w.find(function(r) { return start >= r.start && start < r.end; });
+            if (hit) return hit.branch;
+        }
+        var rec = get_duty_for(practitioner, date);
+        return (rec && rec.branch) || '';
+    }
+
+    // "08:00–12:00, 14:00–17:00", or '' when the duty row has no times.
+    function duty_hours_label(practitioner, date) {
+        var w = duty_windows(practitioner, date);
+        if (!w || !w.length) return '';
+        return w.slice()
+            .sort(function(x, y) { return x.start - y.start; })
+            .map(function(r) { return format_time_label(r.start) + '\u2013' + format_time_label(r.end); })
+            .join(', ');
+    }
+
     function is_slot_bookable(practitioner, date, time_str, duration) {
-        return is_day_working(practitioner, date);
+        var s = time_str_to_minutes(time_str);
+        return is_within_duty(practitioner, date, s, s + (Number(duration) || DEFAULT_DURATION));
+    }
+
+    function first_field(row, names) {
+        for (var i = 0; i < names.length; i++) {
+            var v = row[names[i]];
+            if (v !== undefined && v !== null && v !== '') return String(v);
+        }
+        return '';
     }
 
     // Reads every Duty Assignment for the practitioner -> its
@@ -1022,10 +1091,20 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                             var children = (doc && doc.branch_schedule_assignment) || [];
                             children.forEach(function(c) {
                                 if (!c.date) return;
-                                duty_by_date[c.date] = {
-                                    branch: c.branch || '',
-                                    day_name: c.day_name || ''
-                                };
+                                var rec = duty_by_date[c.date] || (duty_by_date[c.date] = {
+                                    branch: '', day_name: c.day_name || '', windows: [], all_day: false
+                                });
+                                var branch = c.branch || '';
+                                if (!branch) return; // row marks "not available" — adds no hours
+                                if (!rec.branch) rec.branch = branch;
+
+                                var from = first_field(c, DUTY_FROM_FIELDS);
+                                var to   = first_field(c, DUTY_TO_FIELDS);
+                                if (!from || !to) { rec.all_day = true; return; } // no times -> whole day
+                                var s = time_str_to_minutes(from);
+                                var e = time_str_to_minutes(to);
+                                if (e <= s) e = 24 * 60; // runs past midnight: count it up to midnight
+                                rec.windows.push({ start: s, end: e, branch: branch });
                             });
                             done();
                         },
@@ -1075,7 +1154,11 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                 method: 'healthcare.healthcare.doctype.patient_appointment.patient_appointment.get_availability_data',
                 args: call_args,
                 callback: function(r) {
-                    var slots = parse_availability_response(r.message, exclude_name);
+                    // Keep only slots that sit fully inside the Duty Assignment
+                    // From/To window(s) for this date.
+                    var slots = parse_availability_response(r.message, exclude_name).filter(function(s) {
+                        return is_within_duty(practitioner, date, s.mins, s.mins + (Number(s.duration) || DEFAULT_DURATION));
+                    });
                     if (!slots.length) { callback(slots); return; }
 
                     // Healthcare returns ALL of the schedule's slots and leaves it to its
@@ -1429,11 +1512,19 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                 var ok = working[id][d];
                 html += '<div class="cal-lane' + (ok ? '' : ' cal-lane-off') + '">';
 
+                var duty_lbl = ok ? duty_hours_label(id, d) : '';
                 TIME_SLOTS.forEach(function(ts, si) {
                     var sm = TIME_SLOT_MINUTES[si];
-                    var outside = ok && !is_within_hours(id, d, sm, sm + SLOT_MINUTES);
-                    html += '<div class="cal-day-slot' + (ok ? '' : ' cal-slot-off') + (outside ? ' cal-slot-outside' : '') + '"'
-                        + (outside ? ' title="Outside ' + esc(name_of(id)) + '\'s schedule"' : '')
+                    var off_duty = ok && !touches_duty(id, d, sm, sm + SLOT_MINUTES);
+                    var outside  = ok && !off_duty && !is_within_hours(id, d, sm, sm + SLOT_MINUTES);
+                    var title = off_duty
+                        ? 'Off duty \u2014 ' + name_of(id) + ' is on duty ' + duty_lbl
+                        : (outside ? 'Outside ' + name_of(id) + '\'s schedule' : '');
+                    html += '<div class="cal-day-slot'
+                        + (ok ? '' : ' cal-slot-off')
+                        + (off_duty ? ' cal-slot-offduty' : '')
+                        + (outside ? ' cal-slot-outside' : '') + '"'
+                        + (title ? ' title="' + esc(title) + '"' : '')
                         + ' data-date="' + d + '" data-prac="' + esc(id) + '" data-slot="' + si + '"></div>';
                 });
 
@@ -1529,6 +1620,16 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                     return;
                 }
 
+                if (el.classList.contains('cal-slot-offduty')) {
+                    frappe.msgprint({
+                        title: 'Off Duty',
+                        message: esc(name_of(prac)) + ' is on duty only ' + esc(duty_hours_label(prac, d))
+                            + ' on ' + fmt_ddmmyyyy(d) + '.',
+                        indicator: 'orange'
+                    });
+                    return;
+                }
+
                 open_slot_picker(d, prac);
             });
         });
@@ -1603,8 +1704,10 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                         return;
                     }
                     if (!slots.length) {
+                        var hrs = duty_hours_label(prac, dt);
                         picker.fields_dict.slot_list.$wrapper.html(
-                            '<div class="cal-avail-box cal-avail-bad">No open slots left for ' + esc(prac) + ' on ' + fmt_ddmmyyyy(dt) + '.</div>'
+                            '<div class="cal-avail-box cal-avail-bad">No open slots left for ' + esc(prac) + ' on ' + fmt_ddmmyyyy(dt)
+                            + (hrs ? ' within their duty hours (' + esc(hrs) + ')' : '') + '.</div>'
                         );
                         return;
                     }
@@ -1639,7 +1742,9 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                             appointment_time: $(this).attr('data-time'),
                             practitioner: prac,
                             duration: parseInt($(this).attr('data-duration'), 10) || 15,
-                            service_unit: $(this).attr('data-unit') || duty.branch
+                            service_unit: $(this).attr('data-unit')
+                                || duty_branch_at(prac, dt, time_str_to_minutes($(this).attr('data-time')))
+                                || duty.branch
                         };
                         picker.hide();
                         if (opts.on_pick) opts.on_pick(pick);
@@ -1655,8 +1760,14 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
     // with that practitioner's existing appointments. `exclude_name` (optional)
     // is an appointment being rescheduled, so it doesn't clash with itself.
     function check_slot_availability(practitioner, date, time_str, duration, callback, exclude_name) {
-        if (!is_slot_bookable(practitioner, date, time_str, duration)) {
+        if (!is_day_working(practitioner, date)) {
             callback(false, (practitioner || 'This practitioner') + ' is not scheduled to work on ' + fmt_ddmmyyyy(date) + '.');
+            return;
+        }
+        if (!is_slot_bookable(practitioner, date, time_str, duration)) {
+            callback(false, (practitioner || 'This practitioner') + ' is on duty only '
+                + duty_hours_label(practitioner, date) + ' on ' + fmt_ddmmyyyy(date)
+                + '. This time is outside that.');
             return;
         }
         frappe.call({
@@ -1911,8 +2022,11 @@ frappe.pages['appointment-scheduli'].on_page_load = function (wrapper) {
                 return;
             }
             var values = dialog.get_values(true) || {};
-            var duty = get_duty_for(values.practitioner || prefill.practitioner, values.appointment_date);
-            if (duty && duty.branch) dialog.set_value('service_unit', duty.branch);
+            var prac = values.practitioner || prefill.practitioner;
+            var branch = values.appointment_time
+                ? duty_branch_at(prac, values.appointment_date, time_str_to_minutes(values.appointment_time))
+                : ((get_duty_for(prac, values.appointment_date) || {}).branch || '');
+            if (branch) dialog.set_value('service_unit', branch);
         }
 
         function set_status(html, ok) {
